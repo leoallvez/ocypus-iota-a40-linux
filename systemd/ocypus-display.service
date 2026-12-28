@@ -1,0 +1,12 @@
+[Unit]
+Description=Ocypus Iota A40 Dot Matrix Temperature Display
+After=default.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/ocypus-display run -u c -r 1.0
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target

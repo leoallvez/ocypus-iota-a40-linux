@@ -1,0 +1,347 @@
+#!/usr/bin/env python3
+"""
+Ocypus Iota A40 Dot Matrix Temperature Display daemon for Linux.
+
+Reads CPU temperature from Linux sysfs (/sys/class/hwmon) and writes the
+64-byte USB HID Output Report directly to the cooler's hidraw device
+(VID 0x1a2c, PID 0x434d, Report ID 0x07). No external dependencies required.
+"""
+
+import argparse
+import glob
+import logging
+import os
+import signal
+import sys
+import time
+from typing import Optional, Tuple
+
+VID = "1A2C"
+PID = "434D"
+REPORT_ID = 0x07
+REPORT_SIZE = 64
+PREFERRED_SENSORS = ("k10temp", "zenpower", "coretemp", "acpitz")
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(message)s",
+)
+log = logging.getLogger("ocypus-display")
+
+_running = True
+
+
+def _handle_signal(signum: int, _frame) -> None:
+    global _running
+    log.info("Received signal %s, shutting down...", signum)
+    _running = False
+
+
+def find_hidraw_devices(vid: str = VID, pid: str = PID) -> list[Tuple[str, bool]]:
+    """Return list of (dev_path, has_report_id_7) for matching USB HID devices."""
+    vid_u = vid.upper().zfill(4)
+    pid_u = pid.upper().zfill(4)
+    matches: list[Tuple[str, bool]] = []
+
+    for sys_path in sorted(glob.glob("/sys/class/hidraw/hidraw*")):
+        uevent_path = os.path.join(sys_path, "device", "uevent")
+        try:
+            with open(uevent_path, "r", encoding="utf-8", errors="ignore") as f:
+                content = f.read().upper()
+        except OSError:
+            continue
+
+        if f":0000{vid_u}:0000{pid_u}" not in content:
+            continue
+
+        dev_name = os.path.basename(sys_path)
+        dev_path = f"/dev/{dev_name}"
+
+        has_report_7 = False
+        rdesc_path = os.path.join(sys_path, "device", "report_descriptor")
+        try:
+            with open(rdesc_path, "rb") as f:
+                rdesc = f.read()
+            # HID Global Item: Report ID (0x85) = 0x07
+            has_report_7 = b"\x85\x07" in rdesc
+        except OSError:
+            pass
+
+        matches.append((dev_path, has_report_7))
+
+    # Prefer interfaces whose report descriptor declares Report ID 0x07
+    matches.sort(key=lambda item: not item[1])
+    return matches
+
+
+def find_cpu_temp_file(sensor_override: Optional[str] = None) -> Tuple[str, str]:
+    """Find the best CPU temperature sysfs input file and human-readable label."""
+    candidates: list[Tuple[int, str, str]] = []
+
+    for hwmon_dir in sorted(glob.glob("/sys/class/hwmon/hwmon*")):
+        name_path = os.path.join(hwmon_dir, "name")
+        try:
+            with open(name_path, "r", encoding="utf-8") as f:
+                driver_name = f.read().strip()
+        except OSError:
+            continue
+
+        if sensor_override:
+            if sensor_override.lower() not in driver_name.lower():
+                continue
+            driver_prio = 0
+        else:
+            try:
+                driver_prio = PREFERRED_SENSORS.index(driver_name.lower())
+            except ValueError:
+                continue
+
+        for input_path in sorted(glob.glob(os.path.join(hwmon_dir, "temp*_input"))):
+            label_path = input_path.replace("_input", "_label")
+            label = ""
+            try:
+                with open(label_path, "r", encoding="utf-8") as f:
+                    label = f.read().strip()
+            except OSError:
+                pass
+
+            # Prefer Tdie / Tctl / Package id 0
+            label_lower = label.lower()
+            if label_lower in ("tdie", "tctl", "package id 0"):
+                sub_prio = 0
+            elif "tccd" in label_lower or "core 0" in label_lower:
+                sub_prio = 1
+            else:
+                sub_prio = 2
+
+            desc = f"{driver_name}:{label}" if label else driver_name
+            candidates.append((driver_prio * 10 + sub_prio, input_path, desc))
+
+    if not candidates:
+        raise FileNotFoundError(
+            f"No CPU temperature sensor found in /sys/class/hwmon"
+            + (f" matching '{sensor_override}'" if sensor_override else "")
+        )
+
+    candidates.sort(key=lambda item: item[0])
+    _, best_path, best_desc = candidates[0]
+    return best_path, best_desc
+
+
+def read_temp_celsius(temp_path: str) -> float:
+    """Read temperature in degrees Celsius from a hwmon temp*_input file."""
+    with open(temp_path, "r", encoding="utf-8") as f:
+        millidegrees = int(f.read().strip())
+    return millidegrees / 1000.0
+
+
+def build_temp_packet(temp_value: int) -> bytes:
+    """Build the 64-byte HID Output Report for the Ocypus display."""
+    clamped = max(0, min(999, temp_value))
+    buf = bytearray(REPORT_SIZE)
+    buf[0] = REPORT_ID
+    buf[1] = 0xFF
+    buf[2] = 0xFF
+    buf[3] = clamped // 100
+    buf[4] = (clamped % 100) // 10
+    buf[5] = clamped % 10
+    return bytes(buf)
+
+
+def build_blank_packet() -> bytes:
+    """Build a 64-byte HID Output Report to blank/reset the display."""
+    buf = bytearray(REPORT_SIZE)
+    buf[0] = REPORT_ID
+    return bytes(buf)
+
+
+def open_hidraw(dev_path: str) -> int:
+    return os.open(dev_path, os.O_RDWR)
+
+
+def write_packet(fd: int, packet: bytes) -> None:
+    written = os.write(fd, packet)
+    if written != len(packet):
+        log.warning("Short write to hidraw: %d/%d bytes", written, len(packet))
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    devices = find_hidraw_devices()
+    if devices:
+        print("Ocypus HID devices found:")
+        for dev_path, has_r7 in devices:
+            readable = os.access(dev_path, os.R_OK | os.W_OK)
+            r7_note = "Report ID 0x07 confirmed" if has_r7 else "no Report ID 0x07"
+            perm_note = "rw OK" if readable else "PERMISSION DENIED (install udev rule)"
+            print(f"  - {dev_path} ({r7_note}, {perm_note})")
+    else:
+        print(f"No Ocypus HID device found (VID {VID}, PID {PID}).")
+
+    try:
+        temp_path, desc = find_cpu_temp_file(args.sensor)
+        temp_c = read_temp_celsius(temp_path)
+        print(f"CPU temperature sensor: {desc} ({temp_path}) -> {temp_c:.1f}°C")
+    except Exception as exc:
+        print(f"CPU temperature sensor error: {exc}")
+        return 1
+
+    return 0 if devices else 1
+
+
+def cmd_once(args: argparse.Namespace) -> int:
+    devices = find_hidraw_devices()
+    if not devices:
+        log.error("No Ocypus HID device found (VID %s, PID %s).", VID, PID)
+        return 1
+
+    if args.value is not None:
+        val = args.value
+        label = "manual"
+    else:
+        temp_path, label = find_cpu_temp_file(args.sensor)
+        temp_c = read_temp_celsius(temp_path)
+        val = int(round(temp_c * 9.0 / 5.0 + 32.0 if args.unit == "f" else temp_c))
+
+    dev_path = devices[0][0]
+    fd = open_hidraw(dev_path)
+    try:
+        write_packet(fd, build_temp_packet(val))
+        log.info("Sent %d°%s (%s) to %s", val, args.unit.upper(), label, dev_path)
+    finally:
+        os.close(fd)
+    return 0
+
+
+def cmd_off(_args: argparse.Namespace) -> int:
+    devices = find_hidraw_devices()
+    if not devices:
+        log.error("No Ocypus HID device found.")
+        return 1
+
+    dev_path = devices[0][0]
+    fd = open_hidraw(dev_path)
+    try:
+        write_packet(fd, build_blank_packet())
+        log.info("Sent blank packet to %s", dev_path)
+    finally:
+        os.close(fd)
+    return 0
+
+
+def cmd_run(args: argparse.Namespace) -> int:
+    signal.signal(signal.SIGINT, _handle_signal)
+    signal.signal(signal.SIGTERM, _handle_signal)
+
+    temp_path, sensor_desc = find_cpu_temp_file(args.sensor)
+    log.info("Using CPU sensor %s (%s), unit=°%s, rate=%.2fs",
+             sensor_desc, temp_path, args.unit.upper(), args.rate)
+
+    fd: Optional[int] = None
+    dev_path: Optional[str] = None
+    last_warn_time = 0.0
+
+    try:
+        while _running:
+            if fd is None:
+                devices = find_hidraw_devices()
+                if not devices:
+                    now = time.monotonic()
+                    if now - last_warn_time >= 10.0:
+                        log.warning("Waiting for Ocypus device (%s:%s)...", VID, PID)
+                        last_warn_time = now
+                    time.sleep(2.0)
+                    continue
+
+                dev_path = devices[0][0]
+                try:
+                    fd = open_hidraw(dev_path)
+                    log.info("Connected to Ocypus display at %s", dev_path)
+                except PermissionError:
+                    now = time.monotonic()
+                    if now - last_warn_time >= 10.0:
+                        log.error("Permission denied opening %s. Is /etc/udev/rules.d/99-ocypus.rules installed?", dev_path)
+                        last_warn_time = now
+                    time.sleep(5.0)
+                    continue
+                except OSError as exc:
+                    log.warning("Could not open %s: %s", dev_path, exc)
+                    time.sleep(2.0)
+                    continue
+
+            try:
+                temp_c = read_temp_celsius(temp_path)
+            except OSError as exc:
+                log.warning("Sensor read failed (%s), re-detecting...", exc)
+                try:
+                    temp_path, sensor_desc = find_cpu_temp_file(args.sensor)
+                except Exception:
+                    time.sleep(args.rate)
+                    continue
+                temp_c = read_temp_celsius(temp_path)
+
+            display_val = int(round(temp_c * 9.0 / 5.0 + 32.0 if args.unit == "f" else temp_c))
+
+            try:
+                write_packet(fd, build_temp_packet(display_val))
+            except OSError as exc:
+                log.warning("Write to %s failed (%s); will reconnect...", dev_path, exc)
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+                fd = None
+                time.sleep(2.0)
+                continue
+
+            time.sleep(args.rate)
+    finally:
+        if fd is not None:
+            try:
+                write_packet(fd, build_blank_packet())
+            except OSError:
+                pass
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        log.info("Ocypus display daemon stopped.")
+
+    return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        description="Ocypus Iota A40 Dot Matrix Temperature Display driver for Linux"
+    )
+    sub = parser.add_subparsers(dest="command")
+
+    p_status = sub.add_parser("status", help="Check device detection, permissions, and CPU sensor")
+    p_status.add_argument("-s", "--sensor", default=None, help="hwmon driver substring override")
+
+    p_run = sub.add_parser("run", help="Continuously stream CPU temperature to the cooler display")
+    p_run.add_argument("-u", "--unit", choices=["c", "f"], default="c", help="Temperature unit (default: c)")
+    p_run.add_argument("-s", "--sensor", default=None, help="hwmon driver substring override")
+    p_run.add_argument("-r", "--rate", type=float, default=1.0, help="Refresh interval in seconds (default: 1.0)")
+
+    p_once = sub.add_parser("once", help="Send a single temperature reading (or manual value) to test")
+    p_once.add_argument("-u", "--unit", choices=["c", "f"], default="c", help="Temperature unit (default: c)")
+    p_once.add_argument("-s", "--sensor", default=None, help="hwmon driver substring override")
+    p_once.add_argument("--value", type=int, default=None, help="Send a specific integer value instead of sensor temp")
+
+    sub.add_parser("off", help="Blank the display")
+
+    args = parser.parse_args()
+    if args.command is None:
+        args = parser.parse_args(["run"])
+
+    if args.command == "status":
+        return cmd_status(args)
+    if args.command == "once":
+        return cmd_once(args)
+    if args.command == "off":
+        return cmd_off(args)
+    return cmd_run(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
